@@ -6,6 +6,7 @@
 #include "esphome/core/gpio.h"
 
 #include <atomic>
+#include <optional>
 #include <driver/rmt_tx.h>
 #include <freertos/FreeRTOS.h>
 
@@ -14,6 +15,7 @@ namespace esphome::chilipad {
 class ChilipadClimate final : public climate::Climate, public Component {
  public:
   void set_button_pin(InternalGPIOPin *pin) { button_pin_ = pin; }
+  void set_panel_button_input_pin(InternalGPIOPin *pin) { panel_button_pin_ = pin; }
   void set_display_stb_pin(InternalGPIOPin *pin) { stb_pin_ = pin; }
   void set_display_clk_pin(InternalGPIOPin *pin) { clk_pin_ = pin; }
   void set_display_dio_pin(InternalGPIOPin *pin) { dio_pin_ = pin; }
@@ -30,13 +32,23 @@ class ChilipadClimate final : public climate::Climate, public Component {
  private:
   static void clock_interrupt_(ChilipadClimate *self);
   static void strobe_interrupt_(ChilipadClimate *self);
+  static void panel_button_interrupt_(ChilipadClimate *self);
   static bool tap_finished_(rmt_channel_handle_t channel, const rmt_tx_done_event_data_t *event, void *arg);
   void process_display_(const DisplayReading &reading, uint32_t now);
   void update_controls_(uint32_t now);
   bool send_tap_(Button button);
+  bool select_button_source_(bool inject, bool force = false);
   void cancel_request_(const char *reason);
 
   InternalGPIOPin *button_pin_{nullptr};
+  InternalGPIOPin *panel_button_pin_{nullptr};
+  ISRInternalGPIOPin panel_button_isr_;
+  ISRInternalGPIOPin dock_button_isr_;
+  portMUX_TYPE button_lock_ = portMUX_INITIALIZER_UNLOCKED;
+  uint32_t panel_edge_us_{0};
+  uint32_t rmt_output_signal_{0};
+  bool button_override_{false};
+  std::optional<uint32_t> takeover_started_;
   InternalGPIOPin *stb_pin_{nullptr};
   InternalGPIOPin *clk_pin_{nullptr};
   InternalGPIOPin *dio_pin_{nullptr};

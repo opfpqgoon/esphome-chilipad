@@ -5,7 +5,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <driver/gpio.h>
+#include <esp_rom_gpio.h>
 #include <esp_timer.h>
+#include <soc/gpio_sig_map.h>
 #include <soc/soc_caps.h>
 
 namespace esphome::chilipad {
@@ -17,6 +20,8 @@ static constexpr uint32_t CONFIRM_ON_MS = 60;
 static constexpr uint32_t CONFIRM_OFF_MS = 750;
 static constexpr uint32_t TAP_INTERVAL_MS = 350;
 static constexpr uint32_t TAP_TIMEOUT_MS = 2500;
+// The panel sync high is about 4.1 ms. Only change sources in the longer preamble.
+static constexpr uint32_t PANEL_PREAMBLE_US = 5000;
 // Crossing the entire range takes at most 62 setpoint taps plus power.
 static constexpr unsigned MAX_TAPS = 64;
 
@@ -37,7 +42,13 @@ void ChilipadClimate::setup() {
   channel.resolution_hz = 1000000;
   channel.mem_block_symbols = SOC_RMT_MEM_WORDS_PER_CHANNEL;
   channel.trans_queue_depth = 1;
+  channel.flags.init_level = 1;
   esp_err_t error = rmt_new_tx_channel(&channel, &this->tx_channel_);
+  if (error == ESP_OK && this->panel_button_pin_ != nullptr) {
+    gpio_io_config_t output{};
+    error = gpio_get_io_config(channel.gpio_num, &output);
+    this->rmt_output_signal_ = output.sig_out;
+  }
   if (error == ESP_OK) {
     rmt_copy_encoder_config_t encoder{};
     error = rmt_new_copy_encoder(&encoder, &this->tx_encoder_);
@@ -59,12 +70,21 @@ void ChilipadClimate::setup() {
     return;
   }
 
-  // Send an idle frame first so the dock sees a released button after restart.
-  this->tap_started_ = millis();
-  if (!this->send_tap_(Button::IDLE)) {
-    ESP_LOGE(TAG, "Could not send the initial idle button frames");
-    this->mark_failed();
-    return;
+  if (this->panel_button_pin_ != nullptr) {
+    this->panel_button_pin_->setup();
+    this->panel_button_isr_ = this->panel_button_pin_->to_isr();
+    this->dock_button_isr_ = this->button_pin_->to_isr();
+    this->panel_edge_us_ = esp_timer_get_time();
+    this->panel_button_pin_->attach_interrupt(panel_button_interrupt_, this, gpio::INTERRUPT_ANY_EDGE);
+    this->select_button_source_(false, true);
+  } else {
+    // Release any latched dock button in installations without a panel input.
+    this->tap_started_ = millis();
+    if (!this->send_tap_(Button::IDLE)) {
+      ESP_LOGE(TAG, "Could not send the initial idle button frames");
+      this->mark_failed();
+      return;
+    }
   }
   this->stb_pin_->setup();
   this->clk_pin_->setup();
@@ -77,10 +97,37 @@ void ChilipadClimate::setup() {
 
 void ChilipadClimate::dump_config() {
   LOG_CLIMATE("", "Chilipad Dock Pro", this);
-  LOG_PIN("  Button: ", this->button_pin_);
+  LOG_PIN("  Dock button output: ", this->button_pin_);
+  LOG_PIN("  Panel button input: ", this->panel_button_pin_);
   LOG_PIN("  Display STB: ", this->stb_pin_);
   LOG_PIN("  Display CLK: ", this->clk_pin_);
   LOG_PIN("  Display DIO: ", this->dio_pin_);
+}
+
+void IRAM_ATTR ChilipadClimate::panel_button_interrupt_(ChilipadClimate *self) {
+  portENTER_CRITICAL_ISR(&self->button_lock_);
+  self->panel_edge_us_ = esp_timer_get_time();
+  // The GPIO latch follows the panel even while RMT owns the output pad.
+  self->dock_button_isr_.digital_write(self->panel_button_isr_.digital_read());
+  portEXIT_CRITICAL_ISR(&self->button_lock_);
+}
+
+bool ChilipadClimate::select_button_source_(bool inject, bool force) {
+  if (this->panel_button_pin_ == nullptr)
+    return true;
+
+  portENTER_CRITICAL(&this->button_lock_);
+  const bool high = this->panel_button_isr_.digital_read();
+  const uint32_t elapsed = static_cast<uint32_t>(esp_timer_get_time()) - this->panel_edge_us_;
+  const bool can_switch = force || (high && elapsed >= PANEL_PREAMBLE_US);
+  if (can_switch) {
+    this->dock_button_isr_.digital_write(high);
+    const uint32_t signal = inject ? this->rmt_output_signal_ : SIG_GPIO_OUT_IDX;
+    esp_rom_gpio_connect_out_signal(this->button_pin_->get_pin(), signal, false, false);
+    this->button_override_ = inject;
+  }
+  portEXIT_CRITICAL(&this->button_lock_);
+  return can_switch;
 }
 
 void IRAM_ATTR ChilipadClimate::clock_interrupt_(ChilipadClimate *self) {
@@ -224,11 +271,15 @@ void ChilipadClimate::process_display_(const DisplayReading &reading, uint32_t n
 void ChilipadClimate::update_controls_(uint32_t now) {
   if (this->transmitting_.load(std::memory_order_acquire)) {
     if (now - this->tap_started_ >= TAP_TIMEOUT_MS) {
+      if (this->button_override_)
+        this->select_button_source_(false, true);
       this->cancel_request_("the button transmitter did not finish");
       this->mark_failed();
     }
     return;
   }
+  if (this->button_override_ && !this->select_button_source_(false, now - this->tap_started_ >= TAP_TIMEOUT_MS))
+    return;
 
   const auto &reading = this->observed_;
   const bool stable = reading.screen != Screen::UNKNOWN && reading.screen == this->candidate_.screen &&
@@ -264,6 +315,7 @@ void ChilipadClimate::update_controls_(uint32_t now) {
   }
 
   if (!stable) {
+    this->takeover_started_.reset();
     if (reading.screen == Screen::UNKNOWN &&
         (this->desired_power_ != Screen::UNKNOWN || this->desired_target_f_ != UNKNOWN_TEMPERATURE))
       this->cancel_request_("display state is unknown");
@@ -275,10 +327,13 @@ void ChilipadClimate::update_controls_(uint32_t now) {
     button = Button::POWER;
   } else {
     this->desired_power_ = Screen::UNKNOWN;
-    if (reading.screen == Screen::OFF || this->desired_target_f_ == UNKNOWN_TEMPERATURE)
+    if (reading.screen == Screen::OFF || this->desired_target_f_ == UNKNOWN_TEMPERATURE) {
+      this->takeover_started_.reset();
       return;
+    }
     if (this->desired_target_f_ == reading.target_f) {
       this->desired_target_f_ = UNKNOWN_TEMPERATURE;
+      this->takeover_started_.reset();
       return;
     }
     button = this->desired_target_f_ > reading.target_f ? Button::PLUS : Button::MINUS;
@@ -288,8 +343,18 @@ void ChilipadClimate::update_controls_(uint32_t now) {
     this->cancel_request_("tap limit reached");
     return;
   }
+  if (!this->select_button_source_(true)) {
+    if (!this->takeover_started_.has_value())
+      this->takeover_started_ = now;
+    else if (now - *this->takeover_started_ >= TAP_TIMEOUT_MS)
+      this->cancel_request_("no panel button preamble to start the tap");
+    return;
+  }
+  this->takeover_started_.reset();
   this->tap_started_ = now;
   if (!this->send_tap_(button)) {
+    if (this->button_override_)
+      this->select_button_source_(false, true);
     this->cancel_request_("transmitter error");
     return;
   }
@@ -340,6 +405,7 @@ void ChilipadClimate::cancel_request_(const char *reason) {
   ESP_LOGW(TAG, "Stopping Chilipad adjustment: %s", reason);
   this->desired_power_ = Screen::UNKNOWN;
   this->desired_target_f_ = UNKNOWN_TEMPERATURE;
+  this->takeover_started_.reset();
   this->waiting_ = false;
 }
 
