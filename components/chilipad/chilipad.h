@@ -111,6 +111,10 @@ class ChilipadClimate final : public climate::Climate, public Component, public 
   rmt_encoder_handle_t tx_encoder_{nullptr};
   std::array<rmt_symbol_word_t, (LONG_HOLD_FRAMES + RELEASE_FRAMES) * SYMBOLS_PER_FRAME> symbols_{};
   std::atomic<bool> transmitting_{false};
+  uint32_t startup_started_{0};
+  unsigned startup_taps_remaining_{2};
+  Screen startup_first_power_{Screen::UNKNOWN};
+  bool startup_return_pending_{false};
   bool waiting_{false};
   uint32_t press_interval_ms_{350};
   bool use_holds_{true};
