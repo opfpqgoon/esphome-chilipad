@@ -270,7 +270,8 @@ void ChilipadClimate::loop() {
   if (this->parent_ != nullptr)
     this->read_uart_(now);
   this->update_controls_(now);
-  if (this->state_changed_ && this->startup_taps_remaining_ != 1 && this->power_.value != Screen::UNKNOWN) {
+  if (this->state_changed_ && this->startup_taps_remaining_ != 1 && !this->startup_return_pending_ &&
+      this->power_.value != Screen::UNKNOWN) {
     this->mode = this->power_.value == Screen::ON ? climate::CLIMATE_MODE_HEAT_COOL : climate::CLIMATE_MODE_OFF;
     // Keep the displayed setpoint steady while the dock confirms each tap.
     if (this->desired_target_f_ == UNKNOWN_TEMPERATURE)
@@ -456,7 +457,10 @@ void ChilipadClimate::apply_reading_(const DisplayReading &reading, uint32_t now
   };
   const Screen previous_power = this->power_.value;
   const int previous_water = this->water_.value;
-  merge(this->power_, reading.screen, Screen::UNKNOWN);
+  // The return tap should reverse the temporary state. Ignore reports of
+  // that state while the dock is acknowledging the second press.
+  if (!this->startup_return_pending_ || reading.screen != this->starting_screen_)
+    merge(this->power_, reading.screen, Screen::UNKNOWN);
   merge(this->target_, reading.target_f, UNKNOWN_TEMPERATURE,
         this->desired_target_f_ == UNKNOWN_TEMPERATURE);
   merge(this->water_, reading.water_f, UNKNOWN_TEMPERATURE);
@@ -522,6 +526,7 @@ void ChilipadClimate::update_controls_(uint32_t now) {
         this->use_holds_ = false;
     }
     this->waiting_ = false;
+    this->startup_return_pending_ = false;
   }
 
   if (!probing && power == Screen::UNKNOWN)
@@ -587,6 +592,10 @@ void ChilipadClimate::update_controls_(uint32_t now) {
       // The first tap's readback describes the temporary state.
       this->power_ = {Screen::UNKNOWN};
       this->candidate_ = {};
+      this->starting_screen_ = power;
+      this->last_button_ = Button::POWER;
+      this->waiting_ = true;
+      this->startup_return_pending_ = true;
     }
     return;
   }
@@ -643,6 +652,7 @@ void ChilipadClimate::cancel_request_(const char *reason) {
   this->takeover_started_.reset();
   this->waiting_ = false;
   this->startup_taps_remaining_ = 0;
+  this->startup_return_pending_ = false;
 }
 
 }  // namespace esphome::chilipad

@@ -113,6 +113,7 @@ class ChilipadClimate final : public climate::Climate, public Component, public 
   std::atomic<bool> transmitting_{false};
   uint32_t startup_started_{0};
   unsigned startup_taps_remaining_{2};
+  bool startup_return_pending_{false};
   bool waiting_{false};
   uint32_t press_interval_ms_{350};
   bool use_holds_{true};
