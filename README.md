@@ -36,8 +36,11 @@ The ESP32 forwards the panel waveform during normal use. For a Home Assistant ta
 ## Control behavior
 
 - Home Assistant's `Heat/Cool` mode requests dock power on. `Off` requests power off. The bridge compares the request with the last known power state before issuing a toggle.
-- A target received while the dock is off is kept in memory and applied when the dock turns on. The ESP32 waits for a new reading from UART or the display to confirm each tap before continuing.
-- The dock's setpoints are whole degrees from 55–115 °F, plus the `LO` and `HI` settings at 45 °F and 120 °F. Requests are rounded to the nearest whole degree, with values below 55 °F mapped to `LO` and values above 115 °F mapped to `HI`.
+- At startup, the bridge listens for the dock state for two seconds. If power is still unknown and UART is configured, it sends two power taps to prompt a fresh report and return the dock to its original state. Home Assistant requests received while power is unknown wait for readback.
+- A target received while the dock is off is kept in memory and applied when the dock turns on. The ESP32 waits for UART or display confirmation after each press. Large changes use short holds when at least 12 °F from the requested numeric setpoint, then single taps to finish. If a hold overshoots or advances only one step, the bridge finishes with single taps. Home Assistant shows the confirmed final setpoint.
+- Home Assistant gets a target step of 1. The dock's setpoints are whole degrees from 55–115 °F, plus the `LO` and `HI` settings at 45 °F and 120 °F. Requests are rounded to the nearest whole degree, with values below 55 °F mapped to `LO` and values above 115 °F mapped to `HI`.
+- UART power reports update Home Assistant immediately. The dock’s local power-change log can also confirm a bridge-issued power tap when the starting state was known. A freshly blank, enabled display can also confirm a requested power-off after 60 ms.
+- The climate action estimates heating or cooling by comparing circulating-water temperature to the target. It reports idle if the values match or a reading is missing, and off when the dock is off. Home Assistant cards can use this action for heating and cooling colors.
 - UART reports supply confirmed power and water temperature. The bridge also reads setpoint changes from the control-task log. Each field can fall back to the display once its UART reading is no longer recent.
 - The last known power and temperatures stay in memory when the display sleeps or UART goes quiet. A steadily blank, enabled display can indicate power off. Silence alone leaves the cached state intact. If the dock stops emitting both signals, the bridge retains the last reading and stops sending taps that lack confirmation.
 
