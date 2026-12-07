@@ -44,7 +44,7 @@ class ChilipadClimate final : public climate::Climate, public Component, public 
   void process_uart_line_(std::string_view line, uint32_t now);
   void apply_reading_(const DisplayReading &reading, uint32_t now, bool from_uart);
   void update_controls_(uint32_t now);
-  bool send_tap_(Button button, size_t active_frames = TAP_FRAMES);
+  bool send_tap_(Button button, size_t active_frames);
   bool select_button_source_(bool inject, bool force = false);
   void cancel_request_(const char *reason);
 
@@ -112,11 +112,12 @@ class ChilipadClimate final : public climate::Climate, public Component, public 
   std::array<rmt_symbol_word_t, (LONG_HOLD_FRAMES + RELEASE_FRAMES) * SYMBOLS_PER_FRAME> symbols_{};
   std::atomic<bool> transmitting_{false};
   uint32_t startup_started_{0};
-  unsigned startup_taps_remaining_{2};
-  bool startup_return_pending_{false};
+  enum class Startup { LISTENING, WAKE_SENT, DONE };
+  Startup startup_{Startup::LISTENING};
   bool waiting_{false};
   uint32_t press_interval_ms_{350};
   bool use_holds_{true};
+  bool retried_unchanged_target_{false};
   Button last_button_{Button::IDLE};
   Screen starting_screen_{Screen::UNKNOWN};
   int starting_target_f_{UNKNOWN_TEMPERATURE};

@@ -24,7 +24,6 @@ static constexpr uint32_t DISPLAY_FRAME_GAP_MS = 250;
 static constexpr uint32_t CONFIRM_ON_MS = 60;
 static constexpr uint32_t CONFIRM_DISPLAY_WATER_MS = 160;
 static constexpr uint32_t UART_DEBUG_STATS_MS = 10000;
-static constexpr uint32_t CONFIRM_OFF_MS = 750;
 static constexpr uint32_t UART_PRIORITY_MS = 1000;
 static constexpr size_t UART_READ_BUDGET = 4096;
 static constexpr uint32_t TAP_INTERVAL_MS = 350;
@@ -41,12 +40,6 @@ static constexpr uint32_t TAP_TIMEOUT_MS = 2500;
 static constexpr uint32_t PANEL_PREAMBLE_US = 5000;
 // Crossing the entire range takes at most 62 setpoint taps plus power.
 static constexpr unsigned MAX_TAPS = 64;
-
-static uint32_t display_settle_ms(Screen screen) {
-  if (screen == Screen::UNKNOWN)
-    return 0;
-  return screen == Screen::OFF ? CONFIRM_OFF_MS : CONFIRM_ON_MS;
-}
 
 static float to_celsius(int fahrenheit) {
   return fahrenheit == UNKNOWN_TEMPERATURE ? NAN : (fahrenheit - 32) * (5.0f / 9.0f);
@@ -104,14 +97,6 @@ void ChilipadClimate::setup() {
     this->panel_edge_us_ = esp_timer_get_time();
     this->panel_button_pin_->attach_interrupt(panel_button_interrupt_, this, gpio::INTERRUPT_ANY_EDGE);
     this->select_button_source_(false, true);
-  } else {
-    // Release any latched dock button in installations without a panel input.
-    this->tap_started_ = millis();
-    if (!this->send_tap_(Button::IDLE)) {
-      ESP_LOGE(TAG, "Could not send the initial idle button frames");
-      this->mark_failed();
-      return;
-    }
   }
   this->startup_started_ = millis();
   this->stb_pin_->setup();
@@ -237,8 +222,10 @@ void ChilipadClimate::control(const climate::ClimateCall &call) {
   }
   if (call.get_target_temperature().has_value() && std::isfinite(*call.get_target_temperature())) {
     const int target = dock_setpoint_f(*call.get_target_temperature() * 1.8f + 32.0f);
-    if (target != this->desired_target_f_)
+    if (target != this->desired_target_f_) {
       this->use_holds_ = true;
+      this->retried_unchanged_target_ = false;
+    }
     this->desired_target_f_ = target;
   }
   this->taps_sent_ = 0;
@@ -270,8 +257,7 @@ void ChilipadClimate::loop() {
   if (this->parent_ != nullptr)
     this->read_uart_(now);
   this->update_controls_(now);
-  if (this->state_changed_ && this->startup_taps_remaining_ != 1 && !this->startup_return_pending_ &&
-      this->power_.value != Screen::UNKNOWN) {
+  if (this->state_changed_ && this->power_.value != Screen::UNKNOWN) {
     this->mode = this->power_.value == Screen::ON ? climate::CLIMATE_MODE_HEAT_COOL : climate::CLIMATE_MODE_OFF;
     // Keep the displayed setpoint steady while the dock confirms each tap.
     if (this->desired_target_f_ == UNKNOWN_TEMPERATURE)
@@ -303,7 +289,10 @@ void ChilipadClimate::process_display_(const DisplayReading &reading, uint32_t n
   const bool confirming_off = reading.screen == Screen::OFF && this->waiting_ &&
                               this->last_button_ == Button::POWER && this->starting_screen_ == Screen::ON &&
                               static_cast<int32_t>(this->candidate_since_ - this->tap_started_) >= 0;
-  if (now - this->candidate_since_ < (confirming_off ? CONFIRM_ON_MS : display_settle_ms(reading.screen)))
+  // A blank panel can also mean the dock is running with the screen asleep.
+  if (reading.screen == Screen::OFF && !confirming_off)
+    return;
+  if (reading.screen != Screen::UNKNOWN && now - this->candidate_since_ < CONFIRM_ON_MS)
     return;
   if (confirming_off && this->power_.value == Screen::ON)
     this->power_.from_uart = false;
@@ -457,10 +446,7 @@ void ChilipadClimate::apply_reading_(const DisplayReading &reading, uint32_t now
   };
   const Screen previous_power = this->power_.value;
   const int previous_water = this->water_.value;
-  // The return tap should reverse the temporary state. Ignore reports of
-  // that state while the dock is acknowledging the second press.
-  if (!this->startup_return_pending_ || reading.screen != this->starting_screen_)
-    merge(this->power_, reading.screen, Screen::UNKNOWN);
+  merge(this->power_, reading.screen, Screen::UNKNOWN);
   merge(this->target_, reading.target_f, UNKNOWN_TEMPERATURE,
         this->desired_target_f_ == UNKNOWN_TEMPERATURE);
   merge(this->water_, reading.water_f, UNKNOWN_TEMPERATURE);
@@ -491,16 +477,20 @@ void ChilipadClimate::update_controls_(uint32_t now) {
   if (elapsed < this->press_interval_ms_)
     return;
 
-  if (this->startup_taps_remaining_ == 2) {
-    if (this->power_.value != Screen::UNKNOWN || this->parent_ == nullptr)
-      this->startup_taps_remaining_ = 0;
-    else if (now - this->startup_started_ < STARTUP_READBACK_MS)
+  if (this->startup_ != Startup::DONE) {
+    if (this->power_.value != Screen::UNKNOWN) {
+      this->startup_ = Startup::DONE;
+    } else if (this->startup_ == Startup::WAKE_SENT) {
+      if (elapsed < TAP_TIMEOUT_MS)
+        return;
+      ESP_LOGD(TAG, "No active display or UART power report after startup wake tap; assuming off");
+      this->apply_reading_({Screen::OFF}, now, false);
+      this->startup_ = Startup::DONE;
+    } else if (now - this->startup_started_ < STARTUP_READBACK_MS) {
       return;
+    }
   }
-  if (this->startup_taps_remaining_ == 1 && this->power_.value == Screen::UNKNOWN &&
-      now - this->tap_started_ < TAP_TIMEOUT_MS)
-    return;
-  const bool probing = this->startup_taps_remaining_ != 0;
+  const bool probing = this->startup_ == Startup::LISTENING;
 
   const Screen power = this->power_.value;
   const int target = this->target_.value;
@@ -513,11 +503,19 @@ void ChilipadClimate::update_controls_(uint32_t now) {
                                                       : target < this->starting_target_f_;
     }
     if (!confirmed) {
-      if (elapsed >= timeout)
+      if (elapsed < timeout)
+        return;
+      const bool unchanged = this->last_button_ != Button::POWER && power == Screen::ON &&
+                             target == this->starting_target_f_ && now - this->target_.updated_ms <= elapsed;
+      if (!unchanged || this->retried_unchanged_target_ || this->desired_target_f_ == UNKNOWN_TEMPERATURE) {
         this->cancel_request_("UART and display did not confirm the tap");
-      return;
+        return;
+      }
+      // A sleeping panel can consume the first adjustment as a wake press.
+      this->retried_unchanged_target_ = true;
+      this->use_holds_ = false;
     }
-    if (this->press_interval_ms_ > TAP_INTERVAL_MS) {
+    if (confirmed && this->press_interval_ms_ > TAP_INTERVAL_MS) {
       const bool overshot = (this->last_button_ == Button::PLUS && target > this->desired_target_f_) ||
                             (this->last_button_ == Button::MINUS && target < this->desired_target_f_);
       if (this->uart_debug_)
@@ -526,7 +524,6 @@ void ChilipadClimate::update_controls_(uint32_t now) {
         this->use_holds_ = false;
     }
     this->waiting_ = false;
-    this->startup_return_pending_ = false;
   }
 
   if (!probing && power == Screen::UNKNOWN)
@@ -535,7 +532,7 @@ void ChilipadClimate::update_controls_(uint32_t now) {
   Button button;
   size_t active_frames = TAP_FRAMES;
   if (probing) {
-    button = Button::POWER;
+    button = Button::PLUS;
   } else if (this->desired_power_ != Screen::UNKNOWN && this->desired_power_ != power) {
     button = Button::POWER;
   } else {
@@ -583,20 +580,13 @@ void ChilipadClimate::update_controls_(uint32_t now) {
     return;
   }
   if (button == Button::POWER)
-    ESP_LOGD(TAG, "Sent dock power tap (startup probe: %s)", probing ? "yes" : "no");
+    ESP_LOGD(TAG, "Sent dock power tap");
   this->press_interval_ms_ = active_frames == TAP_FRAMES
                                  ? TAP_INTERVAL_MS
                                  : (active_frames + RELEASE_FRAMES) * FRAME_DURATION_LIMIT_MS + HOLD_SETTLE_MS;
   if (probing) {
-    if (--this->startup_taps_remaining_ == 0) {
-      // The first tap's readback describes the temporary state.
-      this->power_ = {Screen::UNKNOWN};
-      this->candidate_ = {};
-      this->starting_screen_ = power;
-      this->last_button_ = Button::POWER;
-      this->waiting_ = true;
-      this->startup_return_pending_ = true;
-    }
+    ESP_LOGD(TAG, "Sent startup display wake tap");
+    this->startup_ = Startup::WAKE_SENT;
     return;
   }
   this->taps_sent_++;
@@ -613,8 +603,6 @@ bool IRAM_ATTR ChilipadClimate::tap_finished_(rmt_channel_handle_t, const rmt_tx
 
 bool ChilipadClimate::send_tap_(Button button, size_t active_frames) {
   // A frame is 30.5 ms: preamble, sync, sixteen data widths, and parity.
-  if (button == Button::IDLE)
-    active_frames = 0;
   const size_t frames = active_frames + RELEASE_FRAMES;
   for (size_t frame = 0; frame < frames; frame++) {
     auto *symbols = this->symbols_.data() + frame * SYMBOLS_PER_FRAME;
@@ -651,8 +639,7 @@ void ChilipadClimate::cancel_request_(const char *reason) {
   this->desired_target_f_ = UNKNOWN_TEMPERATURE;
   this->takeover_started_.reset();
   this->waiting_ = false;
-  this->startup_taps_remaining_ = 0;
-  this->startup_return_pending_ = false;
+  this->startup_ = Startup::DONE;
 }
 
 }  // namespace esphome::chilipad
