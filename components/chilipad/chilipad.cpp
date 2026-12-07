@@ -29,10 +29,10 @@ static constexpr uint32_t UART_PRIORITY_MS = 1000;
 static constexpr size_t UART_READ_BUDGET = 4096;
 static constexpr uint32_t TAP_INTERVAL_MS = 350;
 // Live UART traces show repeat intervals reaching about 50 ms after
-// roughly four seconds. Release before that stage and verify the result.
+// roughly four seconds. Reserve the longest hold for the largest gaps.
 static constexpr int SHORT_HOLD_MIN_DISTANCE_F = 14;
 static constexpr int HOLD_MIN_DISTANCE_F = 20;
-static constexpr int LONG_HOLD_MIN_DISTANCE_F = 32;
+static constexpr int LONG_HOLD_MIN_DISTANCE_F = 30;
 static constexpr uint32_t FRAME_DURATION_LIMIT_MS = 31;
 static constexpr uint32_t HOLD_SETTLE_MS = 250;
 static constexpr uint32_t STARTUP_READBACK_MS = 2000;

@@ -103,8 +103,8 @@ class ChilipadClimate final : public climate::Climate, public Component, public 
 
   static constexpr size_t TAP_FRAMES = 5;
   static constexpr size_t SHORT_HOLD_FRAMES = 80;
-  static constexpr size_t HOLD_FRAMES = 100;
-  static constexpr size_t LONG_HOLD_FRAMES = 120;
+  static constexpr size_t HOLD_FRAMES = 112;
+  static constexpr size_t LONG_HOLD_FRAMES = 134;
   static constexpr size_t RELEASE_FRAMES = 2;
   static constexpr size_t SYMBOLS_PER_FRAME = 10;
   rmt_channel_handle_t tx_channel_{nullptr};
