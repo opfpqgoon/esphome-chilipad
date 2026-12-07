@@ -77,6 +77,8 @@ class ChilipadClimate final : public climate::Climate, public Component, public 
   DisplayReading candidate_;
   uint32_t candidate_since_{0};
   uint32_t last_display_ms_{0};
+  int display_water_candidate_f_{UNKNOWN_TEMPERATURE};
+  uint32_t display_water_candidate_since_{0};
   template<typename T> struct CachedField {
     T value;
     uint32_t updated_ms{0};
@@ -93,13 +95,16 @@ class ChilipadClimate final : public climate::Climate, public Component, public 
   uint32_t uart_debug_window_ms_{0};
   unsigned uart_debug_chunks_{0};
   unsigned uart_debug_skipped_{0};
+  uint32_t uart_debug_stats_ms_{0};
+  unsigned uart_debug_bytes_{0};
+  unsigned uart_debug_lines_{0};
   int desired_target_f_{UNKNOWN_TEMPERATURE};
   Screen desired_power_{Screen::UNKNOWN};
 
   static constexpr size_t TAP_FRAMES = 5;
-  static constexpr size_t SHORT_HOLD_FRAMES = 180;
-  static constexpr size_t HOLD_FRAMES = 270;
-  static constexpr size_t LONG_HOLD_FRAMES = 340;
+  static constexpr size_t SHORT_HOLD_FRAMES = 80;
+  static constexpr size_t HOLD_FRAMES = 100;
+  static constexpr size_t LONG_HOLD_FRAMES = 120;
   static constexpr size_t RELEASE_FRAMES = 2;
   static constexpr size_t SYMBOLS_PER_FRAME = 10;
   rmt_channel_handle_t tx_channel_{nullptr};

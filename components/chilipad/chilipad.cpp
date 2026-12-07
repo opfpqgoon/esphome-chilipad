@@ -22,12 +22,14 @@ static constexpr unsigned UART_LOG_CHUNKS_PER_SECOND = 24;
 static constexpr uint32_t MAX_REFRESH_US = 5000;
 static constexpr uint32_t DISPLAY_FRAME_GAP_MS = 250;
 static constexpr uint32_t CONFIRM_ON_MS = 60;
+static constexpr uint32_t CONFIRM_DISPLAY_WATER_MS = 160;
+static constexpr uint32_t UART_DEBUG_STATS_MS = 10000;
 static constexpr uint32_t CONFIRM_OFF_MS = 750;
 static constexpr uint32_t UART_PRIORITY_MS = 1000;
 static constexpr size_t UART_READ_BUDGET = 4096;
 static constexpr uint32_t TAP_INTERVAL_MS = 350;
-// The dock samples holds every 20 ms. Its repeat thresholds shorten after
-// 150 samples (3 s) and again at 300 and 400 samples (6 and 8 s).
+// Live UART traces show repeat intervals reaching about 50 ms after
+// roughly four seconds. Release before that stage and verify the result.
 static constexpr int SHORT_HOLD_MIN_DISTANCE_F = 14;
 static constexpr int HOLD_MIN_DISTANCE_F = 20;
 static constexpr int LONG_HOLD_MIN_DISTANCE_F = 32;
@@ -129,6 +131,7 @@ void ChilipadClimate::dump_config() {
   LOG_PIN("  Display CLK: ", this->clk_pin_);
   LOG_PIN("  Display DIO: ", this->dio_pin_);
   ESP_LOGCONFIG(TAG, "  Dock UART readback: %s", this->parent_ != nullptr ? "enabled" : "disabled");
+  ESP_LOGCONFIG(TAG, "  Dock UART debug: %s", this->uart_debug_ ? "enabled" : "disabled");
 }
 
 void IRAM_ATTR ChilipadClimate::panel_button_interrupt_(ChilipadClimate *self) {
@@ -257,8 +260,10 @@ void ChilipadClimate::loop() {
 
   const uint32_t now = millis();
   if (pending && now - received_ms < DISPLAY_FRAME_GAP_MS) {
-    if (received_ms - this->last_display_ms_ >= DISPLAY_FRAME_GAP_MS)
+    if (received_ms - this->last_display_ms_ >= DISPLAY_FRAME_GAP_MS) {
       this->candidate_ = {};
+      this->display_water_candidate_f_ = UNKNOWN_TEMPERATURE;
+    }
     this->last_display_ms_ = received_ms;
     this->process_display_(decode_display(ram, enabled), received_ms);
   }
@@ -301,10 +306,26 @@ void ChilipadClimate::process_display_(const DisplayReading &reading, uint32_t n
     return;
   if (confirming_off && this->power_.value == Screen::ON)
     this->power_.from_uart = false;
-  this->apply_reading_(reading, now, false);
+  DisplayReading settled = reading;
+  if (reading.water_f != this->display_water_candidate_f_) {
+    this->display_water_candidate_f_ = reading.water_f;
+    this->display_water_candidate_since_ = now;
+  }
+  if (now - this->display_water_candidate_since_ < CONFIRM_DISPLAY_WATER_MS)
+    settled.water_f = UNKNOWN_TEMPERATURE;
+  this->apply_reading_(settled, now, false);
 }
 
 void ChilipadClimate::read_uart_(uint32_t now) {
+  if (this->uart_debug_ && now - this->uart_debug_stats_ms_ >= UART_DEBUG_STATS_MS) {
+    ESP_LOGD(UART_TAG, "Received %u bytes, %u complete text lines in the last %u ms",
+             this->uart_debug_bytes_, this->uart_debug_lines_,
+             static_cast<unsigned>(now - this->uart_debug_stats_ms_));
+    this->uart_debug_stats_ms_ = now;
+    this->uart_debug_bytes_ = 0;
+    this->uart_debug_lines_ = 0;
+  }
+
   uint8_t bytes[128];
   size_t remaining = std::min(UART_READ_BUDGET, this->available());
   while (remaining != 0) {
@@ -312,6 +333,8 @@ void ChilipadClimate::read_uart_(uint32_t now) {
     if (!this->read_array(bytes, count))
       return;
     remaining -= count;
+    if (this->uart_debug_)
+      this->uart_debug_bytes_ += count;
     for (size_t i = 0; i < count; i++) {
       const uint8_t byte = bytes[i];
       if (byte == '\r' || byte == '\n') {
@@ -320,8 +343,10 @@ void ChilipadClimate::read_uart_(uint32_t now) {
         if (!this->discard_uart_line_ && this->uart_line_size_ != 0) {
           this->uart_line_[this->uart_line_size_] = '\0';
           const std::string_view line{this->uart_line_.data(), this->uart_line_size_};
-          if (this->uart_debug_)
+          if (this->uart_debug_) {
+            this->uart_debug_lines_++;
             this->log_uart_line_(line, now);
+          }
           this->process_uart_line_(line, now);
         }
         this->uart_line_size_ = 0;
@@ -403,11 +428,16 @@ void ChilipadClimate::process_uart_line_(std::string_view line, uint32_t now) {
   const size_t change = line.find(marker);
   if (change == std::string_view::npos)
     return;
-  // The control task logs the new request as crr and the previous applied value as pn.
+  // The dock's reported setpoint matches pn, the value the control task is switching to.
+  constexpr std::string_view next_marker = "- pn=";
   const char *value = line.data() + change + marker.size();
   char *parsed_end;
+  const float previous = std::strtof(value, &parsed_end);
+  if (parsed_end == value || !std::isfinite(previous) || !std::string_view(parsed_end).starts_with(next_marker))
+    return;
+  value = parsed_end + next_marker.size();
   const float target = std::strtof(value, &parsed_end);
-  if (parsed_end != value && std::isfinite(target) && std::string_view(parsed_end).starts_with("- pn="))
+  if (parsed_end != value && target >= LOW_SETPOINT_F && target <= HIGH_SETPOINT_F)
     this->apply_reading_({Screen::UNKNOWN, dock_setpoint_f(target)}, now, true);
 }
 
