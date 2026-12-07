@@ -94,6 +94,7 @@ void ChilipadClimate::setup() {
     this->panel_button_pin_->setup();
     this->panel_button_isr_ = this->panel_button_pin_->to_isr();
     this->dock_button_isr_ = this->button_pin_->to_isr();
+    this->dock_button_gpio_ = channel.gpio_num;
     this->panel_edge_us_ = esp_timer_get_time();
     this->panel_button_pin_->attach_interrupt(panel_button_interrupt_, this, gpio::INTERRUPT_ANY_EDGE);
     this->select_button_source_(false, true);
@@ -121,25 +122,63 @@ void ChilipadClimate::dump_config() {
 
 void IRAM_ATTR ChilipadClimate::panel_button_interrupt_(ChilipadClimate *self) {
   portENTER_CRITICAL_ISR(&self->button_lock_);
-  self->panel_edge_us_ = esp_timer_get_time();
+  const uint32_t now = esp_timer_get_time();
+  const uint32_t width = now - self->panel_edge_us_;
+  const bool high = self->panel_button_isr_.digital_read();
+  self->panel_edge_us_ = now;
   // The GPIO latch follows the panel even while RMT owns the output pad.
-  self->dock_button_isr_.digital_write(self->panel_button_isr_.digital_read());
+  self->dock_button_isr_.digital_write(high);
+
+  if (!high && width >= 3600 && width <= 4600) {
+    self->panel_bits_ = 1;  // The sync pulse precedes the 17 data and parity widths.
+    self->panel_word_ = 0;
+  } else if (self->panel_bits_ != 0) {
+    const bool short_pulse = width >= 350 && width <= 750;
+    const bool long_pulse = width >= 1250 && width <= 1850;
+    if (!short_pulse && !long_pulse) {
+      self->panel_bits_ = 0;
+    } else {
+      self->panel_word_ = (self->panel_word_ << 1) | long_pulse;
+      if (++self->panel_bits_ == 18) {
+        self->panel_bits_ = 0;
+        const uint32_t word = self->panel_word_;
+        const uint8_t buttons = word >> 9;
+        uint8_t parity = buttons;
+        parity ^= parity >> 4;
+        parity ^= parity >> 2;
+        parity ^= parity >> 1;
+        if (((word >> 1) & 0xFF) == (buttons ^ 0xFF) && ((word ^ parity) & 1) == 0) {
+          self->panel_pressed_ = buttons != 0;
+          self->panel_press_pending_ |= self->panel_pressed_;
+          if (self->panel_pressed_ && self->panel_can_interrupt_ && high) {
+            // The last bit ends on the rising edge of the next preamble.
+            // Return the line now so the dock receives the next full frame.
+            esp_rom_gpio_connect_out_signal(self->dock_button_gpio_, SIG_GPIO_OUT_IDX, false, false);
+            self->panel_can_interrupt_ = false;
+            self->panel_interrupted_tx_ = true;
+          }
+        }
+      }
+    }
+  }
   portEXIT_CRITICAL_ISR(&self->button_lock_);
 }
 
-bool ChilipadClimate::select_button_source_(bool inject, bool force) {
+bool ChilipadClimate::select_button_source_(bool inject, bool force, bool interruptible) {
   if (this->panel_button_pin_ == nullptr)
     return true;
 
   portENTER_CRITICAL(&this->button_lock_);
   const bool high = this->panel_button_isr_.digital_read();
   const uint32_t elapsed = static_cast<uint32_t>(esp_timer_get_time()) - this->panel_edge_us_;
-  const bool can_switch = force || (high && elapsed >= PANEL_PREAMBLE_US);
+  const bool panel_busy = this->panel_pressed_ || this->panel_press_pending_;
+  const bool can_switch = force || (high && elapsed >= PANEL_PREAMBLE_US && (!inject || !panel_busy));
   if (can_switch) {
     this->dock_button_isr_.digital_write(high);
     const uint32_t signal = inject ? this->rmt_output_signal_ : SIG_GPIO_OUT_IDX;
     esp_rom_gpio_connect_out_signal(this->button_pin_->get_pin(), signal, false, false);
     this->button_override_ = inject;
+    this->panel_can_interrupt_ = inject && interruptible;
   }
   portEXIT_CRITICAL(&this->button_lock_);
   return can_switch;
@@ -227,6 +266,7 @@ void ChilipadClimate::control(const climate::ClimateCall &call) {
       this->retried_unchanged_target_ = false;
     }
     this->desired_target_f_ = target;
+    this->state_changed_ = true;
   }
   this->taps_sent_ = 0;
 }
@@ -257,11 +297,13 @@ void ChilipadClimate::loop() {
   if (this->parent_ != nullptr)
     this->read_uart_(now);
   this->update_controls_(now);
-  if (this->state_changed_ && this->power_.value != Screen::UNKNOWN) {
+  if (this->state_changed_ &&
+      (this->power_.value != Screen::UNKNOWN || this->desired_target_f_ != UNKNOWN_TEMPERATURE ||
+       std::isfinite(this->target_temperature))) {
     this->mode = this->power_.value == Screen::ON ? climate::CLIMATE_MODE_HEAT_COOL : climate::CLIMATE_MODE_OFF;
-    // Keep the displayed setpoint steady while the dock confirms each tap.
-    if (this->desired_target_f_ == UNKNOWN_TEMPERATURE)
-      this->target_temperature = to_celsius(this->target_.value);
+    const int displayed_target = this->desired_target_f_ != UNKNOWN_TEMPERATURE ? this->desired_target_f_
+                                                                                : this->target_.value;
+    this->target_temperature = to_celsius(displayed_target);
     this->current_temperature = to_celsius(this->water_.value);
     this->action = climate::CLIMATE_ACTION_OFF;
     if (this->power_.value == Screen::ON) {
@@ -460,6 +502,27 @@ void ChilipadClimate::apply_reading_(const DisplayReading &reading, uint32_t now
 }
 
 void ChilipadClimate::update_controls_(uint32_t now) {
+  if (this->panel_button_pin_ != nullptr) {
+    portENTER_CRITICAL(&this->button_lock_);
+    const bool panel_pressed = this->panel_pressed_ || this->panel_press_pending_;
+    if (this->panel_interrupted_tx_) {
+      this->button_override_ = false;
+      this->panel_interrupted_tx_ = false;
+    }
+    this->panel_press_pending_ = false;
+    portEXIT_CRITICAL(&this->button_lock_);
+
+    const bool adjusting_target = this->waiting_ && this->last_button_ != Button::POWER;
+    if (panel_pressed && (adjusting_target || this->desired_target_f_ != UNKNOWN_TEMPERATURE)) {
+      ESP_LOGD(TAG, "Panel button interrupted the setpoint adjustment");
+      this->desired_target_f_ = UNKNOWN_TEMPERATURE;
+      this->state_changed_ = true;
+      this->takeover_started_.reset();
+      if (adjusting_target)
+        this->waiting_ = false;
+    }
+  }
+
   const uint32_t elapsed = now - this->tap_started_;
   const uint32_t timeout = TAP_TIMEOUT_MS + this->press_interval_ms_ - TAP_INTERVAL_MS;
   if (this->transmitting_.load(std::memory_order_acquire)) {
@@ -542,7 +605,7 @@ void ChilipadClimate::update_controls_(uint32_t now) {
       return;
     }
     if (this->desired_target_f_ == target) {
-      this->state_changed_ |= this->target_temperature != to_celsius(target);
+      this->state_changed_ = true;
       this->desired_target_f_ = UNKNOWN_TEMPERATURE;
       this->takeover_started_.reset();
       return;
@@ -564,7 +627,7 @@ void ChilipadClimate::update_controls_(uint32_t now) {
     this->cancel_request_("tap limit reached");
     return;
   }
-  if (!this->select_button_source_(true)) {
+  if (!this->select_button_source_(true, false, !probing && button != Button::POWER)) {
     if (!this->takeover_started_.has_value())
       this->takeover_started_ = now;
     else if (now - *this->takeover_started_ >= TAP_TIMEOUT_MS)

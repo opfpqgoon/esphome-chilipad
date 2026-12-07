@@ -45,7 +45,7 @@ class ChilipadClimate final : public climate::Climate, public Component, public 
   void apply_reading_(const DisplayReading &reading, uint32_t now, bool from_uart);
   void update_controls_(uint32_t now);
   bool send_tap_(Button button, size_t active_frames);
-  bool select_button_source_(bool inject, bool force = false);
+  bool select_button_source_(bool inject, bool force = false, bool interruptible = false);
   void cancel_request_(const char *reason);
 
   InternalGPIOPin *button_pin_{nullptr};
@@ -54,6 +54,13 @@ class ChilipadClimate final : public climate::Climate, public Component, public 
   ISRInternalGPIOPin dock_button_isr_;
   portMUX_TYPE button_lock_ = portMUX_INITIALIZER_UNLOCKED;
   uint32_t panel_edge_us_{0};
+  uint32_t panel_word_{0};
+  uint8_t panel_bits_{0};
+  bool panel_pressed_{false};
+  bool panel_press_pending_{false};
+  bool panel_can_interrupt_{false};
+  bool panel_interrupted_tx_{false};
+  uint32_t dock_button_gpio_{0};
   uint32_t rmt_output_signal_{0};
   bool button_override_{false};
   std::optional<uint32_t> takeover_started_;
