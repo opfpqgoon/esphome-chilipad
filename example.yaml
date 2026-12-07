@@ -24,6 +24,7 @@ climate:
   - platform: chilipad
     name: "Chilipad Dock Pro"
     uart_rx_pin: GPIO21
+    # uart_debug: true  # Show dock UART lines at DEBUG log level.
     button_pin: GPIO23
     panel_button_input_pin:
       number: GPIO22

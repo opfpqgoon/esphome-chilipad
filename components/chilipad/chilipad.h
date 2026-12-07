@@ -22,6 +22,8 @@ class ChilipadClimate final : public climate::Climate, public Component, public 
   void set_display_clk_pin(InternalGPIOPin *pin) { clk_pin_ = pin; }
   void set_display_dio_pin(InternalGPIOPin *pin) { dio_pin_ = pin; }
 
+  void set_uart_debug(bool enabled) { uart_debug_ = enabled; }
+
   void setup() override;
   void loop() override;
   void dump_config() override;
@@ -38,6 +40,7 @@ class ChilipadClimate final : public climate::Climate, public Component, public 
   static bool tap_finished_(rmt_channel_handle_t channel, const rmt_tx_done_event_data_t *event, void *arg);
   void process_display_(const DisplayReading &reading, uint32_t now);
   void read_uart_(uint32_t now);
+  void log_uart_line_(std::string_view line, uint32_t now);
   void process_uart_line_(std::string_view line, uint32_t now);
   void apply_reading_(const DisplayReading &reading, uint32_t now, bool from_uart);
   void update_controls_(uint32_t now);
@@ -86,21 +89,27 @@ class ChilipadClimate final : public climate::Climate, public Component, public 
   std::array<char, 1024> uart_line_{};
   size_t uart_line_size_{0};
   bool discard_uart_line_{false};
+  bool uart_debug_{false};
+  uint32_t uart_debug_window_ms_{0};
+  unsigned uart_debug_chunks_{0};
+  unsigned uart_debug_skipped_{0};
   int desired_target_f_{UNKNOWN_TEMPERATURE};
   Screen desired_power_{Screen::UNKNOWN};
 
   static constexpr size_t TAP_FRAMES = 5;
-  static constexpr size_t HOLD_FRAMES = 40;
+  static constexpr size_t SHORT_HOLD_FRAMES = 180;
+  static constexpr size_t HOLD_FRAMES = 270;
+  static constexpr size_t LONG_HOLD_FRAMES = 340;
   static constexpr size_t RELEASE_FRAMES = 2;
   static constexpr size_t SYMBOLS_PER_FRAME = 10;
   rmt_channel_handle_t tx_channel_{nullptr};
   rmt_encoder_handle_t tx_encoder_{nullptr};
-  std::array<rmt_symbol_word_t, (HOLD_FRAMES + RELEASE_FRAMES) * SYMBOLS_PER_FRAME> symbols_{};
+  std::array<rmt_symbol_word_t, (LONG_HOLD_FRAMES + RELEASE_FRAMES) * SYMBOLS_PER_FRAME> symbols_{};
   std::atomic<bool> transmitting_{false};
   uint32_t startup_started_{0};
   unsigned startup_taps_remaining_{2};
   bool waiting_{false};
-  bool last_was_hold_{false};
+  uint32_t press_interval_ms_{350};
   bool use_holds_{true};
   Button last_button_{Button::IDLE};
   Screen starting_screen_{Screen::UNKNOWN};

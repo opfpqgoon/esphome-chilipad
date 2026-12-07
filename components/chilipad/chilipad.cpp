@@ -16,6 +16,9 @@
 namespace esphome::chilipad {
 
 static constexpr char TAG[] = "chilipad";
+static constexpr char UART_TAG[] = "chilipad.uart";
+static constexpr size_t UART_LOG_CHUNK_SIZE = 192;
+static constexpr unsigned UART_LOG_CHUNKS_PER_SECOND = 24;
 static constexpr uint32_t MAX_REFRESH_US = 5000;
 static constexpr uint32_t DISPLAY_FRAME_GAP_MS = 250;
 static constexpr uint32_t CONFIRM_ON_MS = 60;
@@ -23,9 +26,13 @@ static constexpr uint32_t CONFIRM_OFF_MS = 750;
 static constexpr uint32_t UART_PRIORITY_MS = 1000;
 static constexpr size_t UART_READ_BUDGET = 4096;
 static constexpr uint32_t TAP_INTERVAL_MS = 350;
-// Allow a 40-frame hold and release (~1.28 s) plus time for readback to settle.
-static constexpr uint32_t HOLD_INTERVAL_MS = 1500;
-static constexpr int HOLD_MIN_DISTANCE_F = 12;
+// The dock samples holds every 20 ms. Its repeat thresholds shorten after
+// 150 samples (3 s) and again at 300 and 400 samples (6 and 8 s).
+static constexpr int SHORT_HOLD_MIN_DISTANCE_F = 14;
+static constexpr int HOLD_MIN_DISTANCE_F = 20;
+static constexpr int LONG_HOLD_MIN_DISTANCE_F = 32;
+static constexpr uint32_t FRAME_DURATION_LIMIT_MS = 31;
+static constexpr uint32_t HOLD_SETTLE_MS = 250;
 static constexpr uint32_t STARTUP_READBACK_MS = 2000;
 static constexpr uint32_t TAP_TIMEOUT_MS = 2500;
 // The panel sync high is about 4.1 ms. Only change sources in the longer preamble.
@@ -219,6 +226,7 @@ climate::ClimateTraits ChilipadClimate::traits() {
 void ChilipadClimate::control(const climate::ClimateCall &call) {
   if (call.get_mode().has_value()) {
     this->desired_power_ = *call.get_mode() == climate::CLIMATE_MODE_OFF ? Screen::OFF : Screen::ON;
+    ESP_LOGD(TAG, "Requested dock power: %s", this->desired_power_ == Screen::OFF ? "off" : "on");
     if (this->desired_power_ == Screen::OFF) {
       this->state_changed_ |= this->desired_target_f_ != UNKNOWN_TEMPERATURE;
       this->desired_target_f_ = UNKNOWN_TEMPERATURE;
@@ -307,9 +315,14 @@ void ChilipadClimate::read_uart_(uint32_t now) {
     for (size_t i = 0; i < count; i++) {
       const uint8_t byte = bytes[i];
       if (byte == '\r' || byte == '\n') {
+        if (this->uart_debug_ && this->discard_uart_line_)
+          this->log_uart_line_("[Discarded an oversized or binary UART line]", now);
         if (!this->discard_uart_line_ && this->uart_line_size_ != 0) {
           this->uart_line_[this->uart_line_size_] = '\0';
-          this->process_uart_line_({this->uart_line_.data(), this->uart_line_size_}, now);
+          const std::string_view line{this->uart_line_.data(), this->uart_line_size_};
+          if (this->uart_debug_)
+            this->log_uart_line_(line, now);
+          this->process_uart_line_(line, now);
         }
         this->uart_line_size_ = 0;
         this->discard_uart_line_ = false;
@@ -320,6 +333,27 @@ void ChilipadClimate::read_uart_(uint32_t now) {
           this->uart_line_[this->uart_line_size_++] = byte;
       }
     }
+  }
+}
+
+void ChilipadClimate::log_uart_line_(std::string_view line, uint32_t now) {
+  if (now - this->uart_debug_window_ms_ >= 1000) {
+    if (this->uart_debug_skipped_ != 0)
+      ESP_LOGD(UART_TAG, "Skipped %u dock UART lines due to log rate limit", this->uart_debug_skipped_);
+    this->uart_debug_window_ms_ = now;
+    this->uart_debug_chunks_ = 0;
+    this->uart_debug_skipped_ = 0;
+  }
+
+  const size_t chunks = (line.size() + UART_LOG_CHUNK_SIZE - 1) / UART_LOG_CHUNK_SIZE;
+  if (this->uart_debug_chunks_ + chunks > UART_LOG_CHUNKS_PER_SECOND) {
+    this->uart_debug_skipped_++;
+    return;
+  }
+  this->uart_debug_chunks_ += chunks;
+  for (size_t offset = 0; offset < line.size(); offset += UART_LOG_CHUNK_SIZE) {
+    const int count = std::min(UART_LOG_CHUNK_SIZE, line.size() - offset);
+    ESP_LOGD(UART_TAG, "%s%.*s", offset == 0 ? "RX: " : "RX (continued): ", count, line.data() + offset);
   }
 }
 
@@ -390,15 +424,26 @@ void ChilipadClimate::apply_reading_(const DisplayReading &reading, uint32_t now
     this->state_changed_ |= publish && field.value != value;
     field = {value, now, from_uart};
   };
+  const Screen previous_power = this->power_.value;
+  const int previous_water = this->water_.value;
   merge(this->power_, reading.screen, Screen::UNKNOWN);
   merge(this->target_, reading.target_f, UNKNOWN_TEMPERATURE,
         this->desired_target_f_ == UNKNOWN_TEMPERATURE);
   merge(this->water_, reading.water_f, UNKNOWN_TEMPERATURE);
+  if (this->uart_debug_) {
+    const char *source = from_uart ? "UART" : "display";
+    if (this->power_.value != previous_power)
+      ESP_LOGD(TAG, "Dock power from %s: %s", source, this->power_.value == Screen::OFF ? "off" : "on");
+    if (this->water_.value != previous_water)
+      ESP_LOGD(TAG, "Dock water temperature from %s: %d F", source, this->water_.value);
+  }
 }
 
 void ChilipadClimate::update_controls_(uint32_t now) {
+  const uint32_t elapsed = now - this->tap_started_;
+  const uint32_t timeout = TAP_TIMEOUT_MS + this->press_interval_ms_ - TAP_INTERVAL_MS;
   if (this->transmitting_.load(std::memory_order_acquire)) {
-    if (now - this->tap_started_ >= TAP_TIMEOUT_MS) {
+    if (elapsed >= timeout) {
       if (this->button_override_)
         this->select_button_source_(false, true);
       this->cancel_request_("the button transmitter did not finish");
@@ -406,10 +451,10 @@ void ChilipadClimate::update_controls_(uint32_t now) {
     }
     return;
   }
-  if (this->button_override_ && !this->select_button_source_(false, now - this->tap_started_ >= TAP_TIMEOUT_MS))
+  if (this->button_override_ && !this->select_button_source_(false, elapsed >= timeout))
     return;
 
-  if (now - this->tap_started_ < (this->last_was_hold_ ? HOLD_INTERVAL_MS : TAP_INTERVAL_MS))
+  if (elapsed < this->press_interval_ms_)
     return;
 
   if (this->startup_taps_remaining_ == 2) {
@@ -426,7 +471,6 @@ void ChilipadClimate::update_controls_(uint32_t now) {
   const Screen power = this->power_.value;
   const int target = this->target_.value;
   if (this->waiting_) {
-    const uint32_t elapsed = now - this->tap_started_;
     bool confirmed = false;
     if (this->last_button_ == Button::POWER) {
       confirmed = now - this->power_.updated_ms <= elapsed && power != this->starting_screen_;
@@ -435,14 +479,16 @@ void ChilipadClimate::update_controls_(uint32_t now) {
                                                       : target < this->starting_target_f_;
     }
     if (!confirmed) {
-      if (elapsed >= TAP_TIMEOUT_MS)
+      if (elapsed >= timeout)
         this->cancel_request_("UART and display did not confirm the tap");
       return;
     }
-    if (this->last_was_hold_) {
+    if (this->press_interval_ms_ > TAP_INTERVAL_MS) {
       const bool overshot = (this->last_button_ == Button::PLUS && target > this->desired_target_f_) ||
                             (this->last_button_ == Button::MINUS && target < this->desired_target_f_);
-      if (overshot || std::abs(target - this->starting_target_f_) <= 1)
+      if (this->uart_debug_)
+        ESP_LOGD(TAG, "Dock hold moved setpoint from %d to %d F", this->starting_target_f_, target);
+      if (overshot || std::abs(target - this->starting_target_f_) <= 4)
         this->use_holds_ = false;
     }
     this->waiting_ = false;
@@ -452,7 +498,7 @@ void ChilipadClimate::update_controls_(uint32_t now) {
     return;
 
   Button button;
-  bool hold = false;
+  size_t active_frames = TAP_FRAMES;
   if (probing) {
     button = Button::POWER;
   } else if (this->desired_power_ != Screen::UNKNOWN && this->desired_power_ != power) {
@@ -471,8 +517,15 @@ void ChilipadClimate::update_controls_(uint32_t now) {
     }
     button = this->desired_target_f_ > target ? Button::PLUS : Button::MINUS;
     const int numeric_goal = std::clamp(this->desired_target_f_, MIN_NUMERIC_SETPOINT_F, MAX_NUMERIC_SETPOINT_F);
-    hold = this->use_holds_ && target >= MIN_NUMERIC_SETPOINT_F && target <= MAX_NUMERIC_SETPOINT_F &&
-           std::abs(numeric_goal - target) >= HOLD_MIN_DISTANCE_F;
+    const int distance = std::abs(numeric_goal - target);
+    if (this->use_holds_ && target >= MIN_NUMERIC_SETPOINT_F && target <= MAX_NUMERIC_SETPOINT_F &&
+        distance >= SHORT_HOLD_MIN_DISTANCE_F) {
+      active_frames = SHORT_HOLD_FRAMES;
+      if (distance >= LONG_HOLD_MIN_DISTANCE_F)
+        active_frames = LONG_HOLD_FRAMES;
+      else if (distance >= HOLD_MIN_DISTANCE_F)
+        active_frames = HOLD_FRAMES;
+    }
   }
 
   if (this->taps_sent_ >= MAX_TAPS) {
@@ -488,13 +541,17 @@ void ChilipadClimate::update_controls_(uint32_t now) {
   }
   this->takeover_started_.reset();
   this->tap_started_ = now;
-  if (!this->send_tap_(button, hold ? HOLD_FRAMES : TAP_FRAMES)) {
+  if (!this->send_tap_(button, active_frames)) {
     if (this->button_override_)
       this->select_button_source_(false, true);
     this->cancel_request_("transmitter error");
     return;
   }
-  this->last_was_hold_ = hold;
+  if (button == Button::POWER)
+    ESP_LOGD(TAG, "Sent dock power tap (startup probe: %s)", probing ? "yes" : "no");
+  this->press_interval_ms_ = active_frames == TAP_FRAMES
+                                 ? TAP_INTERVAL_MS
+                                 : (active_frames + RELEASE_FRAMES) * FRAME_DURATION_LIMIT_MS + HOLD_SETTLE_MS;
   if (probing) {
     if (--this->startup_taps_remaining_ == 0) {
       // The first tap's readback describes the temporary state.

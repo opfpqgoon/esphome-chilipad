@@ -19,6 +19,7 @@ CONF_DISPLAY_STB_PIN = "display_stb_pin"
 CONF_DISPLAY_CLK_PIN = "display_clk_pin"
 CONF_DISPLAY_DIO_PIN = "display_dio_pin"
 CONF_UART_RX_PIN = "uart_rx_pin"
+CONF_UART_DEBUG = "uart_debug"
 CONF_DOCK_UART_COMPONENT_ID = "dock_uart_component_id"
 
 PIN_OPTIONS = (
@@ -65,6 +66,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Required(CONF_DISPLAY_DIO_PIN): pins.internal_gpio_input_pin_schema,
             cv.Exclusive(CONF_UART_RX_PIN, "dock_uart"): pins.internal_gpio_input_pin_schema,
             cv.Exclusive(CONF_UART_ID, "dock_uart"): cv.use_id(uart.UARTComponent),
+            cv.Optional(CONF_UART_DEBUG, default=False): cv.boolean,
             cv.GenerateID(CONF_DOCK_UART_COMPONENT_ID): cv.declare_id(uart.IDFUARTComponent),
         }
     )
@@ -76,6 +78,8 @@ CONFIG_SCHEMA = cv.All(
 
 
 def FINAL_VALIDATE_SCHEMA(config):
+    if config[CONF_UART_DEBUG] and CONF_UART_ID not in config and CONF_UART_RX_PIN not in config:
+        raise cv.Invalid("uart_debug requires uart_rx_pin or uart_id", [CONF_UART_DEBUG])
     if CONF_UART_ID in config:
         uart.final_validate_device_schema(
             "chilipad", baud_rate=115200, require_rx=True, data_bits=8, parity="NONE", stop_bits=1
@@ -87,6 +91,8 @@ async def to_code(config):
     esp32.include_builtin_idf_component("esp_driver_rmt")
     var = await climate.new_climate(config)
     await cg.register_component(var, config)
+    if config[CONF_UART_DEBUG]:
+        cg.add(var.set_uart_debug(True))
     if CONF_UART_RX_PIN in config:
         bus_id = config[CONF_DOCK_UART_COMPONENT_ID]
         await uart.to_code(
