@@ -2,17 +2,19 @@
 
 #include "protocol.h"
 #include "esphome/components/climate/climate.h"
+#include "esphome/components/uart/uart.h"
 #include "esphome/core/component.h"
 #include "esphome/core/gpio.h"
 
 #include <atomic>
 #include <optional>
+#include <string_view>
 #include <driver/rmt_tx.h>
 #include <freertos/FreeRTOS.h>
 
 namespace esphome::chilipad {
 
-class ChilipadClimate final : public climate::Climate, public Component {
+class ChilipadClimate final : public climate::Climate, public Component, public uart::UARTDevice {
  public:
   void set_button_pin(InternalGPIOPin *pin) { button_pin_ = pin; }
   void set_panel_button_input_pin(InternalGPIOPin *pin) { panel_button_pin_ = pin; }
@@ -35,6 +37,9 @@ class ChilipadClimate final : public climate::Climate, public Component {
   static void panel_button_interrupt_(ChilipadClimate *self);
   static bool tap_finished_(rmt_channel_handle_t channel, const rmt_tx_done_event_data_t *event, void *arg);
   void process_display_(const DisplayReading &reading, uint32_t now);
+  void read_uart_(uint32_t now);
+  void process_uart_line_(std::string_view line, uint32_t now);
+  void apply_reading_(const DisplayReading &reading, uint32_t now, bool from_uart);
   void update_controls_(uint32_t now);
   bool send_tap_(Button button);
   bool select_button_source_(bool inject, bool force = false);
@@ -66,12 +71,21 @@ class ChilipadClimate final : public climate::Climate, public Component {
   bool display_pending_{false};
   uint32_t display_received_ms_{0};
 
-  DisplayReading observed_;
   DisplayReading candidate_;
   uint32_t candidate_since_{0};
   uint32_t last_display_ms_{0};
-  bool seen_display_{false};
-  int confirmed_target_f_{UNKNOWN_TEMPERATURE};
+  template<typename T> struct CachedField {
+    T value;
+    uint32_t updated_ms{0};
+    bool from_uart{false};
+  };
+  CachedField<Screen> power_{Screen::UNKNOWN};
+  CachedField<int> target_{UNKNOWN_TEMPERATURE};
+  CachedField<int> water_{UNKNOWN_TEMPERATURE};
+  bool state_changed_{false};
+  std::array<char, 1024> uart_line_{};
+  size_t uart_line_size_{0};
+  bool discard_uart_line_{false};
   int desired_target_f_{UNKNOWN_TEMPERATURE};
   Screen desired_power_{Screen::UNKNOWN};
 

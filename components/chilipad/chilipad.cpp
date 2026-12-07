@@ -1,10 +1,12 @@
 #include "chilipad.h"
 
+#include "esphome/components/json/json_util.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <driver/gpio.h>
 #include <esp_rom_gpio.h>
 #include <esp_timer.h>
@@ -15,9 +17,11 @@ namespace esphome::chilipad {
 
 static constexpr char TAG[] = "chilipad";
 static constexpr uint32_t MAX_REFRESH_US = 5000;
-static constexpr uint32_t DISPLAY_TIMEOUT_MS = 1000;
+static constexpr uint32_t DISPLAY_FRAME_GAP_MS = 250;
 static constexpr uint32_t CONFIRM_ON_MS = 60;
 static constexpr uint32_t CONFIRM_OFF_MS = 750;
+static constexpr uint32_t UART_PRIORITY_MS = 1000;
+static constexpr size_t UART_READ_BUDGET = 4096;
 static constexpr uint32_t TAP_INTERVAL_MS = 350;
 static constexpr uint32_t TAP_TIMEOUT_MS = 2500;
 // The panel sync high is about 4.1 ms. Only change sources in the longer preamble.
@@ -33,6 +37,16 @@ static uint32_t display_settle_ms(Screen screen) {
 
 static float to_celsius(int fahrenheit) {
   return fahrenheit == UNKNOWN_TEMPERATURE ? NAN : (fahrenheit - 32) * (5.0f / 9.0f);
+}
+
+static int dock_setpoint_f(float fahrenheit) {
+  const int rounded = std::lround(
+      std::clamp(fahrenheit, static_cast<float>(LOW_SETPOINT_F), static_cast<float>(HIGH_SETPOINT_F)));
+  if (rounded < MIN_NUMERIC_SETPOINT_F)
+    return LOW_SETPOINT_F;
+  if (rounded > MAX_NUMERIC_SETPOINT_F)
+    return HIGH_SETPOINT_F;
+  return rounded;
 }
 
 void ChilipadClimate::setup() {
@@ -102,6 +116,7 @@ void ChilipadClimate::dump_config() {
   LOG_PIN("  Display STB: ", this->stb_pin_);
   LOG_PIN("  Display CLK: ", this->clk_pin_);
   LOG_PIN("  Display DIO: ", this->dio_pin_);
+  ESP_LOGCONFIG(TAG, "  Dock UART readback: %s", this->parent_ != nullptr ? "enabled" : "disabled");
 }
 
 void IRAM_ATTR ChilipadClimate::panel_button_interrupt_(ChilipadClimate *self) {
@@ -196,8 +211,8 @@ climate::ClimateTraits ChilipadClimate::traits() {
 }
 
 void ChilipadClimate::control(const climate::ClimateCall &call) {
-  if (this->observed_.screen == Screen::UNKNOWN || this->candidate_.screen == Screen::UNKNOWN) {
-    ESP_LOGW(TAG, "Ignoring request while the display state is unknown");
+  if (this->power_.value == Screen::UNKNOWN) {
+    ESP_LOGW(TAG, "Ignoring request before receiving dock power state");
     return;
   }
 
@@ -207,12 +222,7 @@ void ChilipadClimate::control(const climate::ClimateCall &call) {
       this->desired_target_f_ = UNKNOWN_TEMPERATURE;
   }
   if (call.get_target_temperature().has_value() && std::isfinite(*call.get_target_temperature())) {
-    const float fahrenheit = *call.get_target_temperature() * 1.8f + 32.0f;
-    const int rounded = std::lround(
-        std::clamp(fahrenheit, static_cast<float>(LOW_SETPOINT_F), static_cast<float>(HIGH_SETPOINT_F)));
-    this->desired_target_f_ = rounded < MIN_NUMERIC_SETPOINT_F ? LOW_SETPOINT_F
-                            : rounded > MAX_NUMERIC_SETPOINT_F ? HIGH_SETPOINT_F
-                                                              : rounded;
+    this->desired_target_f_ = dock_setpoint_f(*call.get_target_temperature() * 1.8f + 32.0f);
   }
   this->taps_sent_ = 0;
 }
@@ -232,14 +242,20 @@ void ChilipadClimate::loop() {
   portEXIT_CRITICAL(&this->display_lock_);
 
   const uint32_t now = millis();
-  if (pending && now - received_ms < DISPLAY_TIMEOUT_MS) {
-    if (!this->seen_display_ || received_ms - this->last_display_ms_ >= DISPLAY_TIMEOUT_MS)
+  if (pending && now - received_ms < DISPLAY_FRAME_GAP_MS) {
+    if (received_ms - this->last_display_ms_ >= DISPLAY_FRAME_GAP_MS)
       this->candidate_ = {};
     this->last_display_ms_ = received_ms;
-    this->seen_display_ = true;
     this->process_display_(decode_display(ram, enabled), received_ms);
-  } else if (this->seen_display_ && now - this->last_display_ms_ >= DISPLAY_TIMEOUT_MS) {
-    this->process_display_({}, now);
+  }
+  if (this->parent_ != nullptr)
+    this->read_uart_(now);
+  if (this->state_changed_) {
+    this->mode = this->power_.value == Screen::ON ? climate::CLIMATE_MODE_HEAT_COOL : climate::CLIMATE_MODE_OFF;
+    this->target_temperature = to_celsius(this->target_.value);
+    this->current_temperature = to_celsius(this->water_.value);
+    this->state_changed_ = false;
+    this->publish_state();
   }
   this->update_controls_(now);
 }
@@ -252,20 +268,95 @@ void ChilipadClimate::process_display_(const DisplayReading &reading, uint32_t n
 
   if (now - this->candidate_since_ < display_settle_ms(reading.screen))
     return;
+  this->apply_reading_(reading, now, false);
+}
 
-  if (reading.screen == this->observed_.screen && reading.target_f == this->observed_.target_f &&
-      reading.water_f == this->observed_.water_f)
-    return;
-  this->observed_ = reading;
-  this->current_temperature = to_celsius(reading.water_f);
-  if (reading.screen == Screen::ON) {
-    this->mode = climate::CLIMATE_MODE_HEAT_COOL;
-    this->confirmed_target_f_ = reading.target_f;
-  } else if (reading.screen == Screen::OFF) {
-    this->mode = climate::CLIMATE_MODE_OFF;
+void ChilipadClimate::read_uart_(uint32_t now) {
+  uint8_t bytes[128];
+  size_t remaining = std::min(UART_READ_BUDGET, this->available());
+  while (remaining != 0) {
+    const size_t count = std::min(remaining, sizeof(bytes));
+    if (!this->read_array(bytes, count))
+      return;
+    remaining -= count;
+    for (size_t i = 0; i < count; i++) {
+      const uint8_t byte = bytes[i];
+      if (byte == '\r' || byte == '\n') {
+        if (!this->discard_uart_line_ && this->uart_line_size_ != 0) {
+          this->uart_line_[this->uart_line_size_] = '\0';
+          this->process_uart_line_({this->uart_line_.data(), this->uart_line_size_}, now);
+        }
+        this->uart_line_size_ = 0;
+        this->discard_uart_line_ = false;
+      } else if (!this->discard_uart_line_) {
+        if (this->uart_line_size_ == this->uart_line_.size() - 1 || byte == 0)
+          this->discard_uart_line_ = true;
+        else
+          this->uart_line_[this->uart_line_size_++] = byte;
+      }
+    }
   }
-  this->target_temperature = reading.screen == Screen::UNKNOWN ? NAN : to_celsius(this->confirmed_target_f_);
-  this->publish_state();
+}
+
+void ChilipadClimate::process_uart_line_(std::string_view line, uint32_t now) {
+  const size_t start = line.find('{');
+  const size_t end = line.rfind('}');
+  if (start != std::string_view::npos && end != std::string_view::npos && end > start &&
+      line.find("\"reported\"", start) < end) {
+    json::parse_json(reinterpret_cast<const uint8_t *>(line.data() + start), end - start + 1, [&](JsonObject root) {
+      // AWS replies can echo older state with service metadata. Use dock-originated reports.
+      if (!root["version"].isNull() || !root["timestamp"].isNull())
+        return false;
+      const JsonVariantConst reported = root["state"]["reported"];
+      DisplayReading reading;
+      const JsonVariantConst power = reported["c"]["pwr"];
+      if (power.is<bool>())
+        reading.screen = power.as<bool>() ? Screen::ON : Screen::OFF;
+      else if (power.is<int>() && (power.as<int>() == 0 || power.as<int>() == 1))
+        reading.screen = power.as<int>() == 1 ? Screen::ON : Screen::OFF;
+      const JsonVariantConst target = reported["c"]["setf"];
+      if (target.is<float>()) {
+        const float value = target.as<float>();
+        if (value >= LOW_SETPOINT_F && value <= HIGH_SETPOINT_F)
+          reading.target_f = dock_setpoint_f(value);
+      }
+      const JsonVariantConst water = reported["s"]["wtf"];
+      if (water.is<uint8_t>())
+        reading.water_f = water.as<uint8_t>();
+      this->apply_reading_(reading, now, true);
+      return true;
+    });
+    return;
+  }
+
+  constexpr std::string_view marker = "control_task_manager: crr=";
+  const size_t change = line.find(marker);
+  if (change == std::string_view::npos)
+    return;
+  // The control task logs the new request as crr and the previous applied value as pn.
+  const char *value = line.data() + change + marker.size();
+  char *parsed_end;
+  const float target = std::strtof(value, &parsed_end);
+  if (parsed_end != value && std::isfinite(target) && std::string_view(parsed_end).starts_with("- pn="))
+    this->apply_reading_({Screen::UNKNOWN, dock_setpoint_f(target)}, now, true);
+}
+
+void ChilipadClimate::apply_reading_(const DisplayReading &reading, uint32_t now, bool from_uart) {
+  auto merge = [this, now, from_uart](auto &field, auto value, auto unknown) {
+    if (value == unknown)
+      return;
+    if (!from_uart && field.from_uart) {
+      // A display frame from the mailbox can predate the last processed UART report.
+      const auto age = static_cast<int32_t>(now - field.updated_ms);
+      if (age < static_cast<int32_t>(UART_PRIORITY_MS))
+        return;
+    }
+    this->state_changed_ |= field.value != value;
+    field = {value, now, from_uart};
+  };
+  merge(this->power_, reading.screen, Screen::UNKNOWN);
+  merge(this->target_, reading.target_f, UNKNOWN_TEMPERATURE);
+  merge(this->water_, reading.water_f, UNKNOWN_TEMPERATURE);
 }
 
 void ChilipadClimate::update_controls_(uint32_t now) {
@@ -281,62 +372,46 @@ void ChilipadClimate::update_controls_(uint32_t now) {
   if (this->button_override_ && !this->select_button_source_(false, now - this->tap_started_ >= TAP_TIMEOUT_MS))
     return;
 
-  const auto &reading = this->observed_;
-  const bool stable = reading.screen != Screen::UNKNOWN && reading.screen == this->candidate_.screen &&
-                      reading.target_f == this->candidate_.target_f &&
-                      this->last_display_ms_ - this->candidate_since_ >= display_settle_ms(reading.screen);
+  const Screen power = this->power_.value;
+  const int target = this->target_.value;
   if (this->waiting_) {
     const uint32_t elapsed = now - this->tap_started_;
     if (elapsed < TAP_INTERVAL_MS)
       return;
 
     bool confirmed = false;
-    if (stable && now - this->last_display_ms_ <= elapsed) {
-      switch (this->last_button_) {
-        case Button::POWER:
-          confirmed = reading.screen != this->starting_screen_;
-          break;
-        case Button::PLUS:
-          confirmed = reading.screen == Screen::ON && reading.target_f > this->starting_target_f_;
-          break;
-        case Button::MINUS:
-          confirmed = reading.screen == Screen::ON && reading.target_f < this->starting_target_f_;
-          break;
-        case Button::IDLE:
-          break;
-      }
+    if (this->last_button_ == Button::POWER) {
+      confirmed = now - this->power_.updated_ms <= elapsed && power != this->starting_screen_;
+    } else if (power == Screen::ON && now - this->target_.updated_ms <= elapsed) {
+      confirmed = this->last_button_ == Button::PLUS ? target > this->starting_target_f_
+                                                      : target < this->starting_target_f_;
     }
     if (!confirmed) {
       if (elapsed >= TAP_TIMEOUT_MS)
-        this->cancel_request_("the display did not confirm the tap");
+        this->cancel_request_("UART and display did not confirm the tap");
       return;
     }
     this->waiting_ = false;
   }
 
-  if (!stable) {
-    this->takeover_started_.reset();
-    if (reading.screen == Screen::UNKNOWN &&
-        (this->desired_power_ != Screen::UNKNOWN || this->desired_target_f_ != UNKNOWN_TEMPERATURE))
-      this->cancel_request_("display state is unknown");
+  if (power == Screen::UNKNOWN)
     return;
-  }
 
   Button button;
-  if (this->desired_power_ != Screen::UNKNOWN && this->desired_power_ != reading.screen) {
+  if (this->desired_power_ != Screen::UNKNOWN && this->desired_power_ != power) {
     button = Button::POWER;
   } else {
     this->desired_power_ = Screen::UNKNOWN;
-    if (reading.screen == Screen::OFF || this->desired_target_f_ == UNKNOWN_TEMPERATURE) {
+    if (power == Screen::OFF || target == UNKNOWN_TEMPERATURE || this->desired_target_f_ == UNKNOWN_TEMPERATURE) {
       this->takeover_started_.reset();
       return;
     }
-    if (this->desired_target_f_ == reading.target_f) {
+    if (this->desired_target_f_ == target) {
       this->desired_target_f_ = UNKNOWN_TEMPERATURE;
       this->takeover_started_.reset();
       return;
     }
-    button = this->desired_target_f_ > reading.target_f ? Button::PLUS : Button::MINUS;
+    button = this->desired_target_f_ > target ? Button::PLUS : Button::MINUS;
   }
 
   if (this->taps_sent_ >= MAX_TAPS) {
@@ -360,8 +435,8 @@ void ChilipadClimate::update_controls_(uint32_t now) {
   }
   this->taps_sent_++;
   this->last_button_ = button;
-  this->starting_screen_ = reading.screen;
-  this->starting_target_f_ = reading.target_f;
+  this->starting_screen_ = power;
+  this->starting_target_f_ = target;
   this->waiting_ = true;
 }
 
