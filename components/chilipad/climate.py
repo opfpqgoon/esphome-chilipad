@@ -45,6 +45,8 @@ def validate_pins(config):
             raise cv.Invalid("Chilipad signals require non-inverted GPIOs", [option])
         if option != CONF_BUTTON_PIN and pin["mode"].get("output", False):
             raise cv.Invalid("Chilipad input GPIOs must be input-only", [option])
+        if option == CONF_PANEL_BUTTON_INPUT_PIN:
+            pin["mode"].update(input=True, pullup=True, pulldown=False)
         if pin["number"] in used:
             raise cv.Invalid("Each Chilipad signal needs its own GPIO", [option])
         used.add(pin["number"])

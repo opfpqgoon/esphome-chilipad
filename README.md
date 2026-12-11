@@ -29,7 +29,7 @@ Panel connector numbers below run left to right looking into the dock's female c
 
 The PROG header's 3.3 V rail powered the tested ESP32 bridge. Panel connector pin 3 could not supply enough current to keep it running. An independent ESP32 supply with shared ground also works. Disconnect dock-supplied ESP32 power before connecting USB power. Leave dock UART RX, EN, and BOOT disconnected.
 
-Tap STB, CLK, and DIO with the panel still connected. Split **only** the button conductor in an interposer or breakout, then wire its two ends to the separate ESP32 pins in the table. Leave the other conductors in the stock harness connected. The example enables a pull-up on the panel input to provide an idle high level if the panel uses an open-drain output.
+Tap STB, CLK, and DIO with the panel still connected. Split **only** the button conductor in an interposer or breakout, then wire its two ends to the separate ESP32 pins in the table. Leave the other conductors in the stock harness connected. The deployed ESP32 uses an internal pull-up on the panel button input. The component now enables that pull-up automatically to hold the line high when the panel releases it. Specify the GPIO number for `panel_button_input_pin`.
 
 The ESP32 forwards the panel waveform during normal use. For a Home Assistant tap, it takes over the dock-side line during the panel's long high interval, sends the tap and release frames, then resumes forwarding. Physical buttons need the ESP32 powered and running, or a separate hardware bypass. Existing four-GPIO installations can omit `panel_button_input_pin` and keep the panel button conductor disconnected from the dock.
 
