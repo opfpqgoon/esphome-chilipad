@@ -1,3 +1,14 @@
 .esphome/
 __pycache__/
 secrets.yaml
+
+# Generated PCB exports and local KiCad files
+/hardware/chilipad-cardstock-fit.svg
+/hardware/esphome-chilipad-pcbway.zip
+/hardware/.pcbway.*/
+/hardware/esphome-chilipad-backups/
+/hardware/kicad/.history/
+/hardware/kicad/*.kicad_prl
+/hardware/kicad/*.bak
+/hardware/kicad/*.lck
+/hardware/kicad/fp-info-cache
